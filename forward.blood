@@ -47,13 +47,17 @@ priv fn forward(
         if err.kind == .WouldBlock || err.is_interrupted() { return true }
         fail move err
     }
+    track_packet(mut leg, mut to, wire)
+    true
+}
+
+priv fn track_packet(mut leg: Leg, mut to: Leg, wire: std.bytes.Bytes) {
     leg.packets += 1
     leg.bytes += wire.len()
     if wire.byte(2) & libudx.END != 0 { leg.end = .Some(std.bytes.load_u32_le(wire, 12)) }
     if to.end is .Some(seq) {
         if libudx.seq_diff(std.bytes.load_u32_le(wire, 16), seq) > 0 { to.complete = true }
     }
-    true
 }
 
 priv fn authorize_links(

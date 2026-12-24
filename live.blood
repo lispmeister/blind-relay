@@ -1,0 +1,121 @@
+namespace blind_relay
+
+/// Negotiate a JS blind-relay route. The peer that supplied the token
+/// pairs as initiator independently of which peer initiated Noise IK.
+/// Keep control alive and pass it to hyperdht.relay_open, or relay_cancel.
+pub fn negotiate(
+    seed: [u8; 32], relay: [u8; 32], address: dht_rpc.Peer, token: [u8; 32],
+    is_token_owner: bool, local_id: u32, deadline_ns: u64
+) -> (hyperdht.DirectClient, u32) needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let control = hyperdht.direct_connect(seed, relay, address, deadline_ns)?
+    errdefer hyperdht.relay_cancel(move control)
+    if local_id == control.local_id { fail .Rejected }
+    let session = Session.client(std.crypto.ed25519_public(seed))
+    open_channel(mut control, mut session)?
+    send_pair(mut control, mut session, is_token_owner, token, local_id)?
+    let reply = receive_pair(mut control, mut session, deadline_ns)?
+    if reply.id == control.remote_id || reply.is_initiator != is_token_owner ||
+        !std.crypto.ct_eq_fixed(reply.token, token) { fail .Rejected }
+    (move control, reply.id)
+}
+
+priv fn link_live(
+    mut a: hyperdht.DirectClient, mut b: hyperdht.DirectClient,
+    mut first: Session, mut second: Session, deadline_ns: u64
+) -> (Leg, Leg, [u8; 32]) needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno }
+{
+    if std.crypto.ct_eq_fixed(a.remote_key, b.remote_key) { fail .Rejected }
+    open_channel(mut a, mut first)?
+    open_channel(mut b, mut second)?
+    let waiting_a: Option<Pair> = .None
+    let waiting_b: Option<Pair> = .None
+    while waiting_a.is_none() || waiting_b.is_none() {
+        let x = poll_pair(mut a, mut first, mut waiting_a, deadline_ns)?
+        let y = poll_pair(mut b, mut second, mut waiting_b, deadline_ns)?
+        if !x && !y { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    let .Some(req_a) = waiting_a else { fail .Rejected }
+    let .Some(req_b) = waiting_b else { fail .Rejected }
+    if req_a.id == a.remote_id || req_b.id == b.remote_id { fail .Rejected }
+    let pairs = Server.new(1)
+    let _ = pairs.pair(1, req_a)
+    let .Some(link) = pairs.pair(2, req_b) else { fail .Rejected }
+    let id_a = distinct_id(a.local_id)?
+    let id_b = distinct_id(b.local_id)?
+    send_pair(mut a, mut first, req_a.is_initiator, link.token, id_a)?
+    send_pair(mut b, mut second, req_b.is_initiator, link.token, id_b)?
+    (
+        Leg { endpoint: a.endpoint, local_id: id_a, remote_id: req_a.id },
+        Leg { endpoint: b.endpoint, local_id: id_b, remote_id: req_b.id },
+        link.token
+    )
+}
+
+// A paired session stays open for the life of its UDX leg. The transport
+// filters datagrams by the observed control endpoint and assigned stream ID.
+priv fn forward_live(
+    mut source: hyperdht.DirectClient, target: hyperdht.DirectClient,
+    mut session: Session, token: [u8; 32], mut leg: Leg, mut to: Leg, deadline_ns: u64
+) -> hyperdht.DirectProgress needs { std.sys.Net, std.sys.Clock } fails { hyperdht.DirectError, std.sys.IoError } {
+    let packets: Vec<Vec<u8>> = []
+    let messages: Vec<Vec<u8>> = []
+    let progress = hyperdht.relay_tap(mut source, leg.local_id, mut packets, mut messages, deadline_ns)?
+    for message in messages {
+        let .Some(events) = session.recv(message) else { fail .Rejected }
+        for event in events {
+            match event {
+                .Unpair(key) => if std.crypto.ct_eq_fixed(key, token) { fail .Disconnected },
+                .Close => fail .Disconnected,
+                .Send(reply) => if !hyperdht.direct_write(mut source, reply) { fail .Disconnected },
+                _ => fail .Rejected
+            }
+        }
+    }
+    for packet in packets {
+        let .Some(wire) = rewrite(source.endpoint, leg, to, packet) else { continue }
+        // UDP is lossy. Only count forwarded packets, and let the end-to-end
+        // UDX streams retry if the destination socket is congested.
+        if !hyperdht.relay_send(target, wire)? { continue }
+        if wire.byte(2) & libudx.DESTROY != 0 { fail .Disconnected }
+        track_packet(mut leg, mut to, wire)
+    }
+    if hyperdht.direct_eof(source) { return .Closed }
+    progress
+}
+
+/// Keep both accepted control streams active and relay their paired UDX
+/// packets until both FINs are acknowledged, cancellation or deadline.
+pub fn serve_pair(
+    move a: hyperdht.DirectClient, move b: hyperdht.DirectClient, deadline_ns: u64
+) -> Stats needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno }
+{
+    defer hyperdht.relay_cancel(move a)
+    defer hyperdht.relay_cancel(move b)
+    let first = Session.server(a.remote_key)
+    let second = Session.server(b.remote_key)
+    let (left, right, token) = link_live(mut a, mut b, mut first, mut second, deadline_ns)?
+    while !left.complete || !right.complete {
+        let x = forward_live(mut a, b, mut first, token, mut left, mut right, deadline_ns)?
+        let y = forward_live(mut b, a, mut second, token, mut right, mut left, deadline_ns)?
+        if left.complete && right.complete { break }
+        if x is .Closed || y is .Closed { fail .Disconnected }
+        if x is .Idle && y is .Idle { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    Stats { up: right.bytes, down: left.bytes, packets: left.packets + right.packets }
+}
+
+/// Accept two authenticated clients in either pairing role. Each listener
+/// owns a separate relay port. All control and data for a client share one.
+pub fn serve_live(
+    move one: hyperdht.DirectListener, move two: hyperdht.DirectListener,
+    seed: [u8; 32], deadline_ns: u64, allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+) -> Stats needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let (a, b) = accept_both(move one, move two, seed, deadline_ns, allow, authorize)?
+    serve_pair(move a, move b, deadline_ns)?
+}

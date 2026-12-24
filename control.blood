@@ -14,32 +14,42 @@ priv fn send_pair(mut socket: hyperdht.DirectClient, mut session: Session, role:
     if !hyperdht.direct_write(mut socket, pair) { fail .Disconnected }
 }
 
+priv fn poll_pair(mut socket: hyperdht.DirectClient, mut session: Session, mut pending: Option<Pair>, deadline_ns: u64)
+    -> bool needs { std.sys.Net, std.sys.Clock } fails { hyperdht.DirectError, std.sys.IoError }
+{
+    let messages: Vec<Vec<u8>> = []
+    let progress = hyperdht.direct_pump(mut socket, mut messages, deadline_ns)?
+    for message in messages {
+        let .Some(events) = session.recv(message) else { fail .Rejected }
+        for event in events {
+            match event {
+                .Open => {},
+                .Pair(pair) => {
+                    if pending.is_some() || pair.seq != 0 { fail .Rejected }
+                    pending = .Some(pair)
+                },
+                .Send(reply) => if !hyperdht.direct_write(mut socket, reply) { fail .Disconnected },
+                .Unpair(token) => {
+                    if pending is .Some(pair) {
+                        if std.crypto.ct_eq_fixed(pair.token, token) { fail .Disconnected }
+                    }
+                },
+                _ => fail .Rejected
+            }
+        }
+    }
+    if progress is .Closed { fail .Disconnected }
+    progress is .Progress
+}
+
 priv fn receive_pair(mut socket: hyperdht.DirectClient, mut session: Session, deadline_ns: u64) -> Pair
     needs { std.sys.Net, std.sys.Clock } fails { hyperdht.DirectError, std.sys.IoError }
 {
+    let pending: Option<Pair> = .None
     loop {
-        let messages: Vec<Vec<u8>> = []
-        let progress = hyperdht.direct_pump(mut socket, mut messages, deadline_ns)?
-        let result: Option<Pair> = .None
-        for message in messages {
-            let .Some(events) = session.recv(message) else { fail .Rejected }
-            for event in events {
-                match event {
-                    .Open => {},
-                    .Pair(pair) => {
-                        if result.is_some() || pair.seq != 0 { fail .Rejected }
-                        result = .Some(pair)
-                    },
-                    _ => fail .Rejected
-                }
-            }
-        }
-        if result is .Some(pair) { return pair }
-        match progress {
-            .Idle => std.sys.Clock.sleep(std.time.millis(1)),
-            .Progress => {},
-            .Closed => fail .Disconnected
-        }
+        let active = poll_pair(mut socket, mut session, mut pending, deadline_ns)?
+        if pending is .Some(pair) { return pair }
+        if !active { std.sys.Clock.sleep(std.time.millis(1)) }
     }
 }
 
