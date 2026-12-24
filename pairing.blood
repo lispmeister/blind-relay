@@ -1,0 +1,59 @@
+namespace blind_relay
+
+@derive(Copy)
+pub struct Pair {
+    pub is_initiator: bool
+    pub token: [u8; 32]
+    pub id: u32
+    pub seq: u32
+}
+
+/// The same pair message carries a client stream ID in requests and
+/// a relay stream ID in confirmations.
+pub fn pair_encode(mut out: std.bytes.Bytes, pair: Pair) {
+    compact_encoding.uint_encode(mut out, if pair.is_initiator { 1 } else { 0 })
+    out.push_bytes(pair.token)
+    compact_encoding.uint_encode(mut out, pair.id.to_u64())
+    compact_encoding.uint_encode(mut out, pair.seq.to_u64())
+}
+
+priv fn read_token(mut reader: std.bytes.Reader) -> Option<[u8; 32]> {
+    let .Some(raw) = compact_encoding.fixed32_decode(mut reader) else { return .None }
+    let token: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut token, raw)
+    .Some(token)
+}
+
+pub fn pair_decode(data: [u8]) -> Option<Pair> {
+    let r = std.bytes.Reader.new(data)
+    let .Some(flags) = compact_encoding.uint_decode(mut r) else { return .None }
+    if flags > 1 { return .None }
+    let .Some(token) = read_token(mut r) else { return .None }
+    let .Some(id) = compact_encoding.uint_decode(mut r) else { return .None }
+    let .Some(seq) = compact_encoding.uint_decode(mut r) else { return .None }
+    if !r.is_empty() || id > 0xffffffff || seq > 0xffffffff { return .None }
+    .Some(Pair { is_initiator: flags == 1, token, id: id.to_u32(), seq: seq.to_u32() })
+}
+
+pub fn unpair_encode(mut out: std.bytes.Bytes, token: [u8; 32]) {
+    out.push_byte(0)
+    out.push_bytes(token)
+}
+
+pub fn unpair_decode(data: [u8]) -> Option<[u8; 32]> {
+    let r = std.bytes.Reader.new(data)
+    if compact_encoding.uint_decode(mut r) != .Some(0) { return .None }
+    let .Some(token) = read_token(mut r) else { return .None }
+    if !r.is_empty() { return .None }
+    .Some(token)
+}
+
+/// Fresh 32-byte rendezvous token for the authenticated relay handshake.
+pub fn token() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let source = std.sys.Random.bytes(32)?
+    defer std.crypto.Wipe.wipe_in_place(mut source)
+    if source.len() != 32 { fail std.os.Errno { code: std.os.EIO } }
+    let bytes: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut bytes, source)
+    bytes
+}

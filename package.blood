@@ -1,0 +1,8 @@
+Package {
+    name: "blind_relay"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "compact_encoding", source: .Path { path: "../compact-encoding" } },
+        Dep { name: "protomux", source: .Path { path: "../protomux" } }
+    ]
+}

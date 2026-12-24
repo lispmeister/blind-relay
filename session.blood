@@ -1,0 +1,140 @@
+namespace blind_relay
+
+priv const MAX_PENDING: u64 = 1024
+
+pub struct Session {
+    priv channel: protomux.Channel
+    priv is_client: bool
+    priv failed: bool
+    priv pending: Map<str, bool>
+    pub handshake: Vec<u8>
+}
+
+pub enum Event {
+    Open,
+    Pair(Pair),
+    Unpair([u8; 32]),
+    Send(std.bytes.Bytes),
+    Refused,
+    Close
+}
+
+priv fn session(id: [u8], is_client: bool) -> Session {
+    Session {
+        channel: protomux.Channel.new("blind-relay", id),
+        is_client, failed: false, pending: Map.new<str, bool>(), handshake: []
+    }
+}
+
+/// Use the client's public key as the channel ID for HyperDHT, or an empty
+/// slice on both ends to use the default channel.
+pub fn Session.client(id: [u8]) -> Session { session(id, true) }
+pub fn Session.server(id: [u8]) -> Session { session(id, false) }
+pub fn Session.is_open(s: Session) -> bool { !s.failed && s.channel.is_open() }
+pub fn Session.is_closed(s: Session) -> bool { s.failed || s.channel.is_closed() }
+pub fn Session.pending_count(s: Session) -> u64 { s.pending.len() }
+
+pub fn Session.open_with_handshake(mut s: Session, handshake: [u8]) -> Option<std.bytes.Bytes> {
+    s.channel.open(handshake)
+}
+
+pub fn Session.open(mut s: Session) -> Option<std.bytes.Bytes> {
+    s.open_with_handshake([])
+}
+
+pub fn Session.close(mut s: Session) -> Option<std.bytes.Bytes> {
+    s.pending.clear()
+    s.channel.close()
+}
+
+/// Request pairing as a client, or confirm an outstanding request as the
+/// server after the relay streams have been connected.
+pub fn Session.pair(mut s: Session, is_initiator: bool, token: [u8], id: u32) -> Option<std.bytes.Bytes> {
+    if token.len() != 32 || s.is_closed() { return .None }
+    let key = std.enc.hex_str(token)
+    if s.is_client {
+        if s.pending.len() >= MAX_PENDING || s.pending.contains(key) { return .None }
+    } else if s.pending.lookup(key) != .Some(is_initiator) {
+        return .None
+    }
+    let fixed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut fixed, token)
+    let data = std.bytes.Bytes.new()
+    pair_encode(mut data, Pair { is_initiator, token: fixed, id, seq: 0 })
+    let .Some(out) = s.channel.send(0, data) else { return .None }
+    if s.is_client {
+        s.pending.insert(move key, is_initiator)
+    } else {
+        let _ = s.pending.remove(key)
+    }
+    .Some(move out)
+}
+
+/// Unpair also applies after confirmation, once the request is no longer pending.
+pub fn Session.unpair(mut s: Session, token: [u8]) -> Option<std.bytes.Bytes> {
+    if !s.is_client || token.len() != 32 || s.is_closed() { return .None }
+    let fixed: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut fixed, token)
+    let data = std.bytes.Bytes.new()
+    unpair_encode(mut data, fixed)
+    let _ = s.pending.remove(std.enc.hex_str(token))
+    s.channel.send(1, data)
+}
+
+priv fn message(mut s: Session, frame: protomux.Frame, mut events: Vec<Event>) -> bool {
+    if frame.kind == 0 {
+        let .Some(pair) = pair_decode(frame.payload) else { return false }
+        let key = std.enc.hex_str(pair.token)
+        if s.is_client {
+            if s.pending.lookup(key) != .Some(pair.is_initiator) { return true }
+            let _ = s.pending.remove(key)
+        } else {
+            if s.pending.contains(key) { return true }
+            if s.pending.len() >= MAX_PENDING { return false }
+            s.pending.insert(move key, pair.is_initiator)
+        }
+        events.push(.Pair(pair))
+    } else if frame.kind == 1 && !s.is_client {
+        let .Some(token) = unpair_decode(frame.payload) else { return false }
+        let _ = s.pending.remove(std.enc.hex_str(token))
+        events.push(.Unpair(token))
+    }
+    true
+}
+
+/// Consume one complete transport write. Send events contain protocol
+/// rejections that the caller should write back to the same transport.
+pub fn Session.recv(mut s: Session, data: [u8]) -> Option<Vec<Event>> {
+    if s.is_closed() { return .None }
+    let .Some(incoming) = s.channel.recv(data) else {
+        s.pending.clear()
+        s.failed = true
+        return .None
+    }
+    let events = Vec.new<Event>()
+    for event in incoming {
+        match event {
+            .Open(handshake) => {
+                s.handshake = handshake.clone()
+                events.push(.Open)
+            },
+            .Message(frame) => {
+                if !message(mut s, frame, mut events) {
+                    s.pending.clear()
+                    s.failed = true
+                    return .None
+                }
+            },
+            .Send(out) => events.push(.Send(out.clone())),
+            .Refused => {
+                s.pending.clear()
+                events.push(.Refused)
+            },
+            .Close => {
+                s.pending.clear()
+                events.push(.Close)
+            }
+        }
+    }
+    .Some(move events)
+}

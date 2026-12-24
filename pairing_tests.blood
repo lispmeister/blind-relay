@@ -1,0 +1,117 @@
+namespace blind_relay
+
+priv fn open_sessions(mut client: Session, mut server: Session) -> bool {
+    let .Some(a) = client.open() else { return false }
+    let .Some(b) = server.open() else { return false }
+    let .Some(c) = client.recv(b) else { return false }
+    let .Some(d) = server.recv(a) else { return false }
+    c[0] is .Open && d[0] is .Open && client.is_open() && server.is_open()
+}
+
+test "pair: complete both roles, confirm relay IDs, cancel and close" {
+    let token: [u8; 32] = [42; 32]
+    let server = Server.new(4)
+    let a = Session.client([])
+    let sa = Session.server([])
+    let b = Session.client([2u8])
+    let sb = Session.server([2u8])
+    assert open_sessions(mut a, mut sa)
+    assert open_sessions(mut b, mut sb)
+    let .Some(reqa) = a.pair(true, token, 1) else { assert false; return }
+    assert a.pair(true, token, 1).is_none()
+    let .Some(reqb) = b.pair(false, token, 2) else { assert false; return }
+    let .Some(events) = sa.recv(reqa) else { assert false; return }
+    let .Pair(first) = events[0] else { assert false; return }
+    assert server.pair(10, first).is_none() && server.pending_count() == 1
+    let .Some(other) = sb.recv(reqb) else { assert false; return }
+    let .Pair(second) = other[0] else { assert false; return }
+    let .Some(link) = server.pair(11, second) else { assert false; return }
+    assert link.initiator.session == 10 && link.initiator.id == 1
+    assert link.responder.session == 11 && link.responder.id == 2
+    assert link.token == token && server.pending_count() == 0 && server.active_count() == 1
+    assert sa.pair(false, token, 4).is_none()
+    let .Some(acka) = sa.pair(true, token, 4) else { assert false; return }
+    let .Some(ackb) = sb.pair(false, token, 3) else { assert false; return }
+    let .Some(donea) = a.recv(acka) else { assert false; return }
+    let .Some(doneb) = b.recv(ackb) else { assert false; return }
+    let .Pair(ra) = donea[0] else { assert false; return }
+    let .Pair(rb) = doneb[0] else { assert false; return }
+    assert ra.is_initiator && ra.id == 4 && !rb.is_initiator && rb.id == 3
+    assert a.pending_count() == 0 && b.pending_count() == 0
+    let .Some(cancel) = b.unpair(token) else { assert false; return }
+    let .Some(end) = sb.recv(cancel) else { assert false; return }
+    let .Unpair(key) = end[0] else { assert false; return }
+    assert !server.unpair(12, key) && server.unpair(11, key)
+    assert !server.unpair(10, key) && server.active_count() == 0
+    let .Some(close) = a.close() else { assert false; return }
+    let .Some(closed) = sa.recv(close) else { assert false; return }
+    assert closed[0] is .Close && sa.is_closed() && a.is_closed()
+}
+
+test "server: bounded pending pairs, duplicate roles, cancellation and disconnect" {
+    let s = Server.new(1)
+    let a = Pair { is_initiator: false, token: [1; 32], id: 33, seq: 0 }
+    let b = Pair { is_initiator: true, token: [1; 32], id: 44, seq: 0 }
+    let c = Pair { is_initiator: true, token: [2; 32], id: 55, seq: 0 }
+    assert s.pair(1, a).is_none()
+    assert s.pair(2, a).is_none() && s.pair(1, b).is_none()
+    assert s.pair(2, c).is_none() && s.pending_count() == 1
+    assert !s.unpair(1, c.token) && !s.unpair(2, a.token)
+    assert s.unpair(1, a.token) && s.pending_count() == 0
+    assert s.pair(1, a).is_none()
+    let .Some(link) = s.pair(2, b) else { assert false; return }
+    assert link.initiator.id == 44 && link.responder.id == 33
+    assert s.pair(2, b).is_none() && s.active_count() == 1
+    s.disconnect(1)
+    assert s.active_count() == 0
+    assert s.pair(2, c).is_none()
+    s.disconnect(2)
+    assert s.pending_count() == 0
+}
+
+test "client: wrong role, unknown token, cancellation and channel refusal" {
+    let client = Session.client([])
+    let server = Session.server([])
+    assert open_sessions(mut client, mut server)
+    let token: [u8; 32] = [1; 32]
+    assert client.pair(true, token, 1).is_some()
+    let message = std.bytes.Bytes.new()
+    message.push_bytes([1u8, 0])
+    pair_encode(mut message, Pair { is_initiator: false, token, id: 2, seq: 0 })
+    let .Some(ignored) = client.recv(message) else { assert false; return }
+    assert ignored.is_empty() && client.pending_count() == 1
+    message.set(2, 1)
+    message.set(3, 0)
+    let .Some(unknown) = client.recv(message) else { assert false; return }
+    assert unknown.is_empty() && client.pending_count() == 1
+    assert client.unpair(token).is_some() && client.pending_count() == 0
+    let pending = Session.client([])
+    assert pending.open().is_some() && pending.pair(false, token, 4).is_some()
+    let .Some(refusal) = pending.recv([0u8, 2, 1]) else { assert false; return }
+    assert refusal[0] is .Refused && pending.is_closed() && pending.pending_count() == 0
+}
+
+test "pair wire: flags, width boundaries, short frames, extra data and invalid IDs" {
+    let msg = Pair { is_initiator: true, token: [7; 32], id: 0xffffffff, seq: 253 }
+    let payload = std.bytes.Bytes.new()
+    pair_encode(mut payload, msg)
+    let .Some(pair) = pair_decode(payload) else { assert false; return }
+    assert pair.id == msg.id && pair.seq == msg.seq && pair.token == msg.token
+    for i in 0..payload.len() { assert pair_decode(payload.view_of()[..i]).is_none() }
+    payload.push_byte(0)
+    assert pair_decode(payload).is_none()
+    payload.truncate(33)
+    compact_encoding.uint_encode(mut payload, 4294967296)
+    payload.push_byte(0)
+    assert pair_decode(payload).is_none()
+    payload.truncate(33)
+    assert unpair_decode(payload).is_none()
+    payload.set(0, 0)
+    assert unpair_decode(payload) == .Some(msg.token)
+    let client = Session.client([])
+    assert client.open().is_some() && client.pair(true, [1u8; 31], 1).is_none()
+    assert client.unpair([1u8; 33]).is_none()
+    let server = Session.server([])
+    assert server.open().is_some() && server.recv([0u8, 1, 1, 1, 65, 0]).is_some()
+    assert server.recv([0u8, 1]).is_none() && server.is_closed()
+}

@@ -1,0 +1,78 @@
+namespace blind_relay
+
+@derive(Copy)
+pub struct Endpoint {
+    pub session: u64
+    pub id: u32
+}
+
+@derive(Copy)
+pub struct Link {
+    pub token: [u8; 32]
+    pub initiator: Endpoint
+    pub responder: Endpoint
+}
+
+@derive(Copy)
+priv struct Waiting {
+    endpoint: Endpoint
+    is_initiator: bool
+}
+
+pub struct Server {
+    priv capacity: u64
+    priv waiting: Map<str, Waiting>
+    priv active: Map<str, Link>
+}
+
+pub fn Server.new(capacity: u64) -> Server {
+    Server { capacity, waiting: Map.new<str, Waiting>(), active: Map.new<str, Link>() }
+}
+
+pub fn Server.pending_count(s: Server) -> u64 { s.waiting.len() }
+pub fn Server.active_count(s: Server) -> u64 { s.active.len() }
+
+/// Match opposite roles on distinct authenticated sessions. The caller
+/// allocates relay UDX streams, connects them in both directions and only
+/// then confirms each role with the local relay stream ID via Session.pair.
+pub fn Server.pair(mut s: Server, session: u64, pair: Pair) -> Option<Link> {
+    let key = std.enc.hex_str(pair.token)
+    if s.active.contains(key) { return .None }
+    let endpoint = Endpoint { session, id: pair.id }
+    let .Some(first) = s.waiting.lookup(key) else {
+        if s.waiting.len() + s.active.len() < s.capacity {
+            s.waiting.insert(move key, Waiting { endpoint, is_initiator: pair.is_initiator })
+        }
+        return .None
+    }
+    if first.is_initiator == pair.is_initiator || first.endpoint.session == session { return .None }
+    let link = Link {
+        token: pair.token,
+        initiator: if pair.is_initiator { endpoint } else { first.endpoint },
+        responder: if pair.is_initiator { first.endpoint } else { endpoint }
+    }
+    let _ = s.waiting.remove(key)
+    s.active.insert(move key, link)
+    .Some(link)
+}
+
+/// Remove a pending request or an active link owned by this session.
+/// The caller tears down the associated UDX streams.
+pub fn Server.unpair(mut s: Server, session: u64, token: [u8]) -> bool {
+    if token.len() != 32 { return false }
+    let key = std.enc.hex_str(token)
+    if s.waiting.lookup(key) is .Some(first) {
+        if first.endpoint.session != session { return false }
+        let _ = s.waiting.remove(key)
+        return true
+    }
+    let .Some(link) = s.active.lookup(key) else { return false }
+    if link.initiator.session != session && link.responder.session != session { return false }
+    let _ = s.active.remove(key)
+    true
+}
+
+pub fn Server.disconnect(mut s: Server, session: u64) {
+    s.waiting.retain { _, first => first.endpoint.session != session }
+    s.active.retain { _, link => link.initiator.session != session && link.responder.session != session }
+}
