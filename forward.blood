@@ -1,0 +1,155 @@
+namespace blind_relay
+
+priv struct Leg {
+    endpoint: std.sys.SocketAddr
+    local_id: u32
+    remote_id: u32
+    end: Option<u32> = .None
+    complete: bool = false
+    packets: u64 = 0
+    bytes: u64 = 0
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub up: u64
+    pub down: u64
+    pub packets: u64
+}
+
+// A relay never receives the end-to-end keys. Preserve the complete UDX
+// datagram except for the 32-bit stream ID expected by the receiving peer.
+priv fn rewrite(from: std.sys.SocketAddr, leg: Leg, to: Leg, data: [u8]) -> Option<std.bytes.Bytes> {
+    if from != leg.endpoint || data.len() < libudx.HEADER_SIZE || data[0] != 255 || data[1] != 1
+        || std.bytes.load_u32_le(data, 4) != leg.local_id { return .None }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data[..4])
+    out.push_u32_le(to.remote_id)
+    out.push_bytes(data[8..])
+    .Some(move out)
+}
+
+priv fn forward(
+    input: std.os.Fd, output: std.os.Fd, mut leg: Leg, mut to: Leg, mut bytes: std.bytes.Bytes
+) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    bytes.clear()
+    let received = try std.sys.Net.recv_from(input, mut bytes, 65535)
+    let info = match move received {
+        .Ok(info) => info,
+        .Err(err) => {
+            if err.kind == .WouldBlock || err.is_interrupted() { return false }
+            fail move err
+        }
+    }
+    let .Some(wire) = rewrite(info.addr, leg, to, bytes) else { return true }
+    let send = try std.sys.Net.send_to(output, to.endpoint, wire)
+    if send is .Err(err) {
+        if err.kind == .WouldBlock || err.is_interrupted() { return true }
+        fail move err
+    }
+    leg.packets += 1
+    leg.bytes += wire.len()
+    if wire.byte(2) & libudx.END != 0 { leg.end = .Some(std.bytes.load_u32_le(wire, 12)) }
+    if to.end is .Some(seq) {
+        if libudx.seq_diff(std.bytes.load_u32_le(wire, 16), seq) > 0 { to.complete = true }
+    }
+    true
+}
+
+priv fn authorize_links(
+    mut a: hyperdht.DirectClient, mut b: hyperdht.DirectClient, deadline_ns: u64
+) -> (Leg, Leg) needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno }
+{
+    if std.crypto.ct_eq_fixed(a.remote_key, b.remote_key) { fail .Rejected }
+    let first = Session.server(a.remote_key)
+    let second = Session.server(b.remote_key)
+    open_channel(mut a, mut first)?
+    open_channel(mut b, mut second)?
+    let req_a = receive_pair(mut a, mut first, deadline_ns)?
+    let req_b = receive_pair(mut b, mut second, deadline_ns)?
+    if req_a.is_initiator || !req_b.is_initiator { fail .Rejected }
+    let pairs = Server.new(1)
+    let _ = pairs.pair(1, req_a)
+    let .Some(link) = pairs.pair(2, req_b) else { fail .Rejected }
+    let id_a = distinct_id(a.local_id)?
+    let id_b = distinct_id(b.local_id)?
+    send_pair(mut a, mut first, false, link.token, id_a)?
+    finish_control(mut a, deadline_ns)?
+    send_pair(mut b, mut second, true, link.token, id_b)?
+    finish_control(mut b, deadline_ns)?
+    (
+        Leg { endpoint: a.endpoint, local_id: id_a, remote_id: link.responder.id },
+        Leg { endpoint: b.endpoint, local_id: id_b, remote_id: link.initiator.id }
+    )
+}
+
+priv fn route(
+    move a: hyperdht.DirectClient, move b: hyperdht.DirectClient, deadline_ns: u64
+) -> (std.os.Fd, std.os.Fd, Leg, Leg) needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno }
+{
+    errdefer hyperdht.direct_close(move a)
+    errdefer hyperdht.direct_close(move b)
+    let (left, right) = authorize_links(mut a, mut b, deadline_ns)?
+    (hyperdht.direct_release(move a), hyperdht.direct_release(move b), move left, move right)
+}
+
+priv fn start(
+    move responder: hyperdht.DirectListener, move initiator: hyperdht.DirectListener,
+    seed: [u8; 32], deadline_ns: u64, allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+) -> (hyperdht.DirectClient, hyperdht.DirectListener) needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    errdefer hyperdht.direct_listener_close(move initiator)
+    let socket = hyperdht.direct_accept(move responder, seed, deadline_ns, allow, authorize)?
+    (move socket, move initiator)
+}
+
+priv fn accept_both(
+    move responder: hyperdht.DirectListener, move initiator: hyperdht.DirectListener,
+    seed: [u8; 32], deadline_ns: u64, allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+) -> (hyperdht.DirectClient, hyperdht.DirectClient) needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let (a, listener) = start(move responder, move initiator, seed, deadline_ns, allow, authorize)?
+    errdefer hyperdht.direct_close(move a)
+    let b = hyperdht.direct_accept(move listener, seed, deadline_ns, allow, authorize)?
+    (move a, move b)
+}
+
+/// Accept responder first, then initiator. One pair, two UDP sockets and a
+/// caller-supplied absolute deadline. Both endpoints must pass authorization.
+pub fn serve(
+    move responder: hyperdht.DirectListener, move initiator: hyperdht.DirectListener,
+    seed: [u8; 32], deadline_ns: u64, allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+) -> Stats needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let (a, b) = accept_both(move responder, move initiator, seed, deadline_ns, allow, authorize)?
+    let (one, two, left, right) = route(move a, move b, deadline_ns)?
+    defer std.sys.Net.close_quiet(move one)
+    defer std.sys.Net.close_quiet(move two)
+    let bytes = std.bytes.Bytes.with_capacity(65535)
+    while !left.complete || !right.complete {
+        if std.sys.Clock.now() >= deadline_ns { fail .TimedOut }
+        let x = forward(one, two, mut left, mut right, mut bytes)?
+        let y = forward(two, one, mut right, mut left, mut bytes)?
+        if !x && !y { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    Stats { up: right.bytes, down: left.bytes, packets: left.packets + right.packets }
+}
+
+test "relay matches source and stream, rewriting only the destination ID" {
+    let source = std.sys.SocketAddr.localhost(1234)
+    let a = Leg { endpoint: source, local_id: 8, remote_id: 9 }
+    let b = Leg { endpoint: std.sys.SocketAddr.localhost(4567), local_id: 10, remote_id: 11 }
+    let header = libudx.Header { flags: libudx.DATA, stream_id: 8, window: 10, seq: 4, ack: 3 }
+    let packet = libudx.packet_encode(header, [], [], b"opaque").get()?
+    assert rewrite(b.endpoint, a, b, packet).is_none()
+    assert rewrite(b.endpoint, b, a, packet).is_none()
+    assert rewrite(source, a, b, packet.view_of()[..19]).is_none()
+    let wire = rewrite(source, a, b, packet).get()?
+    assert std.bytes.load_u32_le(wire, 4) == 11
+    assert wire.view_of()[..4] == packet.view_of()[..4] && wire.view_of()[8..] == packet.view_of()[8..]
+}

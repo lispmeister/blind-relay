@@ -3,6 +3,9 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "compact_encoding", source: .Path { path: "../compact-encoding" } },
+        Dep { name: "hyperdht", source: .Path { path: "../hyperdht" } },
+        Dep { name: "dht_rpc", source: .Path { path: "../dht-rpc" } },
+        Dep { name: "libudx", source: .Path { path: "../libudx" } },
         Dep { name: "protomux", source: .Path { path: "../protomux" } }
     ]
 }

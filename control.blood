@@ -1,0 +1,96 @@
+namespace blind_relay
+
+priv fn open_channel(mut socket: hyperdht.DirectClient, mut session: Session)
+    fails { hyperdht.DirectError }
+{
+    let .Some(open) = session.open() else { fail .Rejected }
+    if !hyperdht.direct_write(mut socket, open) { fail .Disconnected }
+}
+
+priv fn send_pair(mut socket: hyperdht.DirectClient, mut session: Session, role: bool, token: [u8; 32], id: u32)
+    fails { hyperdht.DirectError }
+{
+    let .Some(pair) = session.pair(role, token, id) else { fail .Rejected }
+    if !hyperdht.direct_write(mut socket, pair) { fail .Disconnected }
+}
+
+priv fn receive_pair(mut socket: hyperdht.DirectClient, mut session: Session, deadline_ns: u64) -> Pair
+    needs { std.sys.Net, std.sys.Clock } fails { hyperdht.DirectError, std.sys.IoError }
+{
+    loop {
+        let messages: Vec<Vec<u8>> = []
+        let progress = hyperdht.direct_pump(mut socket, mut messages, deadline_ns)?
+        let result: Option<Pair> = .None
+        for message in messages {
+            let .Some(events) = session.recv(message) else { fail .Rejected }
+            for event in events {
+                match event {
+                    .Open => {},
+                    .Pair(pair) => {
+                        if result.is_some() || pair.seq != 0 { fail .Rejected }
+                        result = .Some(pair)
+                    },
+                    _ => fail .Rejected
+                }
+            }
+        }
+        if result is .Some(pair) { return pair }
+        match progress {
+            .Idle => std.sys.Clock.sleep(std.time.millis(1)),
+            .Progress => {},
+            .Closed => fail .Disconnected
+        }
+    }
+}
+
+priv fn finish_control(mut socket: hyperdht.DirectClient, deadline_ns: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { hyperdht.DirectError, std.sys.IoError }
+{
+    if !hyperdht.direct_end(mut socket) { fail .Disconnected }
+    loop {
+        let messages: Vec<Vec<u8>> = []
+        let progress = hyperdht.direct_pump(mut socket, mut messages, deadline_ns)?
+        if !messages.is_empty() { fail .Rejected }
+        match progress {
+            .Idle => std.sys.Clock.sleep(std.time.millis(1)),
+            .Progress => {},
+            .Closed => return
+        }
+    }
+}
+
+priv fn distinct_id(avoid: u32) -> u32 needs { std.sys.Random } fails { std.os.Errno } {
+    let n = std.bytes.load_u32_le(std.sys.Random.bytes(4)?, 0)
+    if n == avoid { n.wrapping_add(1) } else { n }
+}
+
+priv fn request_link(
+    seed: [u8; 32], relay: [u8; 32], address: dht_rpc.Peer, token: [u8; 32], initiator: bool, deadline_ns: u64
+) -> (std.os.Fd, std.sys.SocketAddr, u32, u32) needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let control = hyperdht.direct_connect(seed, relay, address, deadline_ns)?
+    errdefer hyperdht.direct_close(move control)
+    let local_id = distinct_id(control.local_id)?
+    let session = Session.client(std.crypto.ed25519_public(seed))
+    open_channel(mut control, mut session)?
+    send_pair(mut control, mut session, initiator, token, local_id)?
+    let reply = receive_pair(mut control, mut session, deadline_ns)?
+    if reply.is_initiator != initiator || !std.crypto.ct_eq_fixed(reply.token, token) { fail .Rejected }
+    finish_control(mut control, deadline_ns)?
+    let endpoint = control.endpoint
+    (hyperdht.direct_release(move control), endpoint, local_id, reply.id)
+}
+
+/// Connect both peers to their respective relay endpoints with the same
+/// fresh, privately distributed token. Authenticate the other peer again
+/// inside the paired stream. No application data uses the relay's keys.
+pub fn connect(
+    seed: [u8; 32], remote: [u8; 32], relay: [u8; 32], address: dht_rpc.Peer,
+    token: [u8; 32], initiator: bool, deadline_ns: u64
+) -> hyperdht.DirectClient needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let (fd, endpoint, local_id, remote_id) = request_link(seed, relay, address, token, initiator, deadline_ns)?
+    hyperdht.paired_connect(move fd, endpoint, local_id, remote_id, initiator, seed, remote, deadline_ns)?
+}

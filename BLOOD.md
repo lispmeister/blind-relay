@@ -11,3 +11,11 @@ On the relay, pass `Pair` events from server sessions to a shared `Server.pair(s
 Each session allows 1,024 pending requests. `Server.new(capacity)` bounds waiting and active tokens together. The server requires opposite roles on distinct sessions, ignores duplicate roles and active-token reuse, and limits cancellation to participating sessions. Wire flags are restricted to the known role bit. IDs and sequence fields fit 32 bits. Pair requests and confirmations emit sequence zero.
 
 Run `blood test blind_relay --engine vm` and `blood test blind_relay --engine native`. Quince's `interop/relay/pairing/verify.mjs` tests pairing against both pinned JavaScript roles over in-memory transports. UDX data forwarding is a separate integration test.
+
+## One-pair relay service
+
+The data plane uses sibling `hyperdht`, `dht-rpc` and `libudx` packages. Bind two HyperDHT listeners and pass them to `serve`, responder first. Supply a relay identity, a nonzero absolute monotonic deadline and admission policies for both addresses and authenticated identities. Each peer calls `connect` with its corresponding port, the pinned relay key, a fresh shared pairing token, its own identity and the expected peer identity.
+
+Each authenticated control stream carries a Protomux channel. The relay requires matching tokens and distinct peers with opposite roles. After confirming the IDs it transfers the two bound sockets to the forwarder. This preserves their observed addresses. It accepts only the expected source and assigned stream ID, rewrites bytes 4–7 of each UDX packet and forwards to the opposite endpoint. It exits after both FINs are acknowledged or at the deadline. The peers authenticate each other with a separate IK exchange on the paired UDX stream and derive their own SecretStream keys.
+
+The native service supports one pair per invocation. Both parties arrange the relay endpoints and pairing token separately. The Protomux messages and pairing interoperate with JavaScript. The two-port service, control socket handoff and in-stream IK framing are specific to Blood peers.
