@@ -16,37 +16,55 @@ pub fn negotiate(
     open_channel(mut control, mut session)?
     send_pair(mut control, mut session, is_token_owner, token, local_id)?
     let reply = receive_pair(mut control, mut session, deadline_ns)?
+    if hyperdht.direct_eof(control) { fail .Disconnected }
     if reply.id == control.remote_id || reply.is_initiator != is_token_owner ||
         !std.crypto.ct_eq_fixed(reply.token, token) { fail .Rejected }
     (move control, reply.id)
 }
 
+priv struct Pairing {
+    session: Session
+    pending: Option<Pair> = .None
+}
+
+priv fn start_live(mut socket: hyperdht.DirectClient) -> Pairing fails { hyperdht.DirectError } {
+    let session = Session.server(socket.remote_key)
+    open_channel(mut socket, mut session)?
+    Pairing { session: move session }
+}
+
+priv fn poll_live(mut socket: hyperdht.DirectClient, mut state: Pairing, deadline_ns: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock } fails { hyperdht.DirectError, std.sys.IoError }
+{
+    let active = poll_pair(mut socket, mut state.session, mut state.pending, deadline_ns)?
+    // A live pair requires an ongoing control stream. The separate socket
+    // handoff protocol deliberately accepts a FIN alongside a PAIR.
+    if hyperdht.direct_eof(socket) { fail .Disconnected }
+    active
+}
+
 priv fn link_live(
     mut a: hyperdht.DirectClient, mut b: hyperdht.DirectClient,
-    mut first: Session, mut second: Session, deadline_ns: u64
+    mut first: Pairing, mut second: Pairing, deadline_ns: u64
 ) -> (Leg, Leg, [u8; 32]) needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno }
 {
     if std.crypto.ct_eq_fixed(a.remote_key, b.remote_key) { fail .Rejected }
-    open_channel(mut a, mut first)?
-    open_channel(mut b, mut second)?
-    let waiting_a: Option<Pair> = .None
-    let waiting_b: Option<Pair> = .None
-    while waiting_a.is_none() || waiting_b.is_none() {
-        let x = poll_pair(mut a, mut first, mut waiting_a, deadline_ns)?
-        let y = poll_pair(mut b, mut second, mut waiting_b, deadline_ns)?
+    while first.pending.is_none() || second.pending.is_none() {
+        let x = poll_live(mut a, mut first, deadline_ns)?
+        let y = poll_live(mut b, mut second, deadline_ns)?
         if !x && !y { std.sys.Clock.sleep(std.time.millis(1)) }
     }
-    let .Some(req_a) = waiting_a else { fail .Rejected }
-    let .Some(req_b) = waiting_b else { fail .Rejected }
+    let .Some(req_a) = first.pending else { fail .Rejected }
+    let .Some(req_b) = second.pending else { fail .Rejected }
     if req_a.id == a.remote_id || req_b.id == b.remote_id { fail .Rejected }
     let pairs = Server.new(1)
     let _ = pairs.pair(1, req_a)
     let .Some(link) = pairs.pair(2, req_b) else { fail .Rejected }
     let id_a = distinct_id(a.local_id)?
     let id_b = distinct_id(b.local_id)?
-    send_pair(mut a, mut first, req_a.is_initiator, link.token, id_a)?
-    send_pair(mut b, mut second, req_b.is_initiator, link.token, id_b)?
+    send_pair(mut a, mut first.session, req_a.is_initiator, link.token, id_a)?
+    send_pair(mut b, mut second.session, req_b.is_initiator, link.token, id_b)?
     (
         Leg { endpoint: a.endpoint, local_id: id_a, remote_id: req_a.id },
         Leg { endpoint: b.endpoint, local_id: id_b, remote_id: req_b.id },
@@ -86,6 +104,47 @@ priv fn forward_live(
     progress
 }
 
+// The final data ACKs have been sent to UDP, but a control reset could
+// overtake them. Let each client close its own control after receiving its
+// last ACK. A missing reset may only hold the relay for this short grace.
+priv fn control_done(mut socket: hyperdht.DirectClient, deadline_ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let messages: Vec<Vec<u8>> = []
+    let progress: Option<hyperdht.DirectProgress> = try hyperdht.direct_pump(mut socket, mut messages, deadline_ns)
+    progress.is_none() || progress is .Some(.Closed) || hyperdht.direct_eof(socket)
+}
+
+priv fn drain_controls(mut a: hyperdht.DirectClient, mut b: hyperdht.DirectClient, deadline_ns: u64)
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let until = std.num.min(deadline_ns, std.sys.Clock.now() + 200000000)
+    let done_a = false
+    let done_b = false
+    while std.sys.Clock.now() < until {
+        done_a = done_a || control_done(mut a, until)
+        done_b = done_b || control_done(mut b, until)
+        if done_a && done_b { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn run_live(
+    mut a: hyperdht.DirectClient, mut b: hyperdht.DirectClient, mut first: Pairing, deadline_ns: u64
+) -> Stats needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno }
+{
+    let second = start_live(mut b)?
+    let (left, right, token) = link_live(mut a, mut b, mut first, mut second, deadline_ns)?
+    while !left.complete || !right.complete {
+        let x = forward_live(mut a, b, mut first.session, token, mut left, mut right, deadline_ns)?
+        let y = forward_live(mut b, a, mut second.session, token, mut right, mut left, deadline_ns)?
+        if left.complete && right.complete { break }
+        if x is .Closed || y is .Closed { fail .Disconnected }
+        if x is .Idle && y is .Idle { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    drain_controls(mut a, mut b, deadline_ns)
+    Stats { up: right.bytes, down: left.bytes, packets: left.packets + right.packets }
+}
+
 /// Keep both accepted control streams active and relay their paired UDX
 /// packets until both FINs are acknowledged, cancellation or deadline.
 pub fn serve_pair(
@@ -95,27 +154,80 @@ pub fn serve_pair(
 {
     defer hyperdht.relay_cancel(move a)
     defer hyperdht.relay_cancel(move b)
-    let first = Session.server(a.remote_key)
-    let second = Session.server(b.remote_key)
-    let (left, right, token) = link_live(mut a, mut b, mut first, mut second, deadline_ns)?
-    while !left.complete || !right.complete {
-        let x = forward_live(mut a, b, mut first, token, mut left, mut right, deadline_ns)?
-        let y = forward_live(mut b, a, mut second, token, mut right, mut left, deadline_ns)?
-        if left.complete && right.complete { break }
-        if x is .Closed || y is .Closed { fail .Disconnected }
-        if x is .Idle && y is .Idle { std.sys.Clock.sleep(std.time.millis(1)) }
+    let first = start_live(mut a)?
+    run_live(mut a, mut b, mut first, deadline_ns)?
+}
+
+priv fn session_deadline(accept_deadline_ns: u64, session_ns: u64, now_ns: u64) -> u64 {
+    if session_ns == 0 { return accept_deadline_ns }
+    now_ns + std.num.min(session_ns, std.u64.MAX - now_ns)
+}
+
+priv fn wait_partner(
+    move a: hyperdht.DirectClient, mut waiting: Option<hyperdht.DirectListener>,
+    seed: [u8; 32], accept_deadline_ns: u64, session_ns: u64,
+    allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+) -> Stats needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    defer hyperdht.relay_cancel(move a)
+    let deadline_ns = session_deadline(accept_deadline_ns, session_ns, std.sys.Clock.now())
+    let first = start_live(mut a)?
+    loop {
+        let active = poll_live(mut a, mut first, deadline_ns)?
+        if hyperdht.direct_accept_poll(mut waiting, seed, deadline_ns, allow, authorize)? is .Some(b) {
+            defer hyperdht.relay_cancel(move b)
+            return run_live(mut a, mut b, mut first, deadline_ns)?
+        }
+        if !active { std.sys.Clock.sleep(std.time.millis(1)) }
     }
-    Stats { up: right.bytes, down: left.bytes, packets: left.packets + right.packets }
+}
+
+priv fn close_waiting(move waiting: Option<hyperdht.DirectListener>) needs { std.sys.Net } {
+    if move waiting is .Some(listener) { hyperdht.direct_listener_close(move listener) }
 }
 
 /// Accept two authenticated clients in either pairing role. Each listener
 /// owns a separate relay port. All control and data for a client share one.
+/// The same absolute deadline covers acceptance, pairing and forwarding.
 pub fn serve_live(
     move one: hyperdht.DirectListener, move two: hyperdht.DirectListener,
     seed: [u8; 32], deadline_ns: u64, allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
 ) -> Stats needs { std.sys.Random, std.sys.Net, std.sys.Clock }
     fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
 {
-    let (a, b) = accept_both(move one, move two, seed, deadline_ns, allow, authorize)?
-    serve_pair(move a, move b, deadline_ns)?
+    serve_live_with_timeout(move one, move two, seed, deadline_ns, 0, allow, authorize)?
+}
+
+/// Wait for the first authenticated control until accept_deadline_ns, then
+/// grant session_ns for its partner, pairing and forwarding. A zero duration
+/// keeps the original absolute deadline throughout, as in serve_live.
+pub fn serve_live_with_timeout(
+    move one: hyperdht.DirectListener, move two: hyperdht.DirectListener,
+    seed: [u8; 32], accept_deadline_ns: u64, session_ns: u64,
+    allow: dht_rpc.Peer -> bool, authorize: [u8; 32] -> bool
+) -> Stats needs { std.sys.Random, std.sys.Net, std.sys.Clock }
+    fails { hyperdht.DirectError, std.sys.IoError, std.os.Errno, std.crypto.Blake2bError }
+{
+    let left: Option<hyperdht.DirectListener> = .Some(move one)
+    let right: Option<hyperdht.DirectListener> = .Some(move two)
+    defer close_waiting(move left)
+    defer close_waiting(move right)
+    loop {
+        if hyperdht.direct_accept_poll(mut left, seed, accept_deadline_ns, allow, authorize)? is .Some(a) {
+            return wait_partner(move a, mut right, seed, accept_deadline_ns, session_ns, allow, authorize)?
+        }
+        if hyperdht.direct_accept_poll(mut right, seed, accept_deadline_ns, allow, authorize)? is .Some(b) {
+            let stats = wait_partner(move b, mut left, seed, accept_deadline_ns, session_ns, allow, authorize)?
+            return Stats { up: stats.down, down: stats.up, packets: stats.packets }
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+test "a late first control gets a fresh session budget only for a timed service" {
+    assert session_deadline(60000000000, 60000000000, 59999000000) == 119999000000
+    assert session_deadline(60000000000, 0, 59999000000) == 60000000000
+    assert session_deadline(60000000000, 1000000000, 100000000) == 1100000000
+    assert session_deadline(60000000000, std.u64.MAX, 1) == std.u64.MAX
 }
